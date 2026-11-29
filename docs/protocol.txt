@@ -75,8 +75,8 @@ Use 0 for the oldest stored lines. Requires the same TLS and token checks as con
 
 ## Request::Upload
 
-Carries BundleInfo, not file bytes. The agent still rejects this request;
-the background worker and upload CLI are not connected yet.
+Carries BundleInfo, not file bytes. CLI agents still reject this request.
+The background worker is tested over loopback; there is no upload CLI yet.
 
 ## Response
 

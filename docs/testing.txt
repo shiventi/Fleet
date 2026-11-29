@@ -13,8 +13,9 @@ Makes sure tests reap every child, even if an assertion fails.
 
 ### upload tests
 
-Checks the ready, raw bytes, and save-or-error exchange over local mutual TLS.
-Also checks that agent upload requests remain disabled and require the token.
+Checks the upload worker over loopback mutual TLS, including status during a
+transfer, bad headers and tokens, full queues, and TLS shutdown. Also checks
+that agents without a worker reject uploads.
 
 ## src/client/tests.rs and src/protocol.rs
 

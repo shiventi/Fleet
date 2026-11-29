@@ -9,12 +9,18 @@ use crate::{Action, ObservedWorkload, plan};
 use rustls::ServerConfig;
 use std::io::{self, Write};
 use std::net::TcpListener;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use crate::metrics::Sampler;
+
+struct UploadJob {
+    stream: ServerStream,
+    bundle: BundleInfo,
+}
 
 //keep app state seperate.
 struct ManagedWorkload {
@@ -83,15 +89,15 @@ impl ManagedWorkload {
 
 pub fn allow_connection(address: &str, desired: AgentManifest, files: &TlsFiles, allow_remote: bool) -> io::Result<()> {
     let config = Arc::new(tls::server_config(files)?);
-    serve(address, desired, config, allow_remote)
+    serve(address, desired, config, allow_remote, None)
 }
 
 pub fn allow_device_connection(address: &str, desired: AgentManifest, identity: &DeviceIdentity, store: &TrustStore, allow_remote: bool) -> io::Result<()> {
     let config = Arc::new(device_tls::server_config(identity, store)?);
-    serve(address, desired, config, allow_remote)
+    serve(address, desired, config, allow_remote, None)
 }
 
-fn serve(address: &str, desired: AgentManifest, config: Arc<ServerConfig>, allow_remote: bool) -> io::Result<()> {
+fn serve(address: &str, desired: AgentManifest, config: Arc<ServerConfig>, allow_remote: bool, upload_directory: Option<PathBuf>) -> io::Result<()> {
     let expected_token = std::env::var("FLEET_TOKEN")
         .map_err(|_| io::Error::other("Your FLEET_TOKEN is not set"))?;
 
@@ -130,6 +136,14 @@ fn serve(address: &str, desired: AgentManifest, config: Arc<ServerConfig>, allow
 
     let mut sampler = Sampler::new();
 
+    let (upload_sender, upload_worker) = match upload_directory {
+        Some(directory) => {
+            let (sender, worker) = start_upload_worker(directory)?;
+            (Some(sender), Some(worker))
+        }
+        None => (None, None),
+    };
+
     while keep_alive.load(Ordering::SeqCst) {
         for workload in &mut workloads {
             workload.tick(&keep_alive);
@@ -137,12 +151,8 @@ fn serve(address: &str, desired: AgentManifest, config: Arc<ServerConfig>, allow
         match listener.accept() {
             Ok((stream, peer_address)) => {
                 println!("Connected: {}", peer_address);
-                let result = tls::accept(stream, Arc::clone(&config)).and_then(|mut stream| {
-                    let result =
-                        handle_client(&mut stream, &mut workloads, &expected_token, &mut sampler);
-                    stream.conn.send_close_notify();
-                    let _ = stream.flush();
-                    result
+                let result = tls::accept(stream, Arc::clone(&config)).and_then(|stream| {
+                    dispatch_client(stream, &mut workloads, &expected_token, &mut sampler, upload_sender.as_ref())
                 });
                 if let Err(e) = result {
                     eprintln!("error handling client {}: {}", peer_address, e);
@@ -158,8 +168,12 @@ fn serve(address: &str, desired: AgentManifest, config: Arc<ServerConfig>, allow
         // pause so we do not waste cpu
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    drop(upload_sender);
     for workload in &mut workloads {
         workload.runner.stop_all();
+    }
+    if let Some(worker) = upload_worker {
+        worker.join().map_err(|_| io::Error::other("Upload worker panicked"))?;
     }
     Ok(())
 }
@@ -175,13 +189,61 @@ fn send_reply(writer: &mut ServerStream, reply: &Response) -> io::Result<()> {
     Ok(())
 }
 
+fn close_stream(stream: &mut ServerStream) {
+    stream.conn.send_close_notify();
+    let _ = stream.flush();
+}
+
+fn dispatch_client(mut stream: ServerStream, workloads: &mut [ManagedWorkload], expected_token: &str, sampler: &mut Sampler, upload_sender: Option<&mpsc::SyncSender<UploadJob>>) -> io::Result<()> {
+    let result = handle_client(&mut stream, workloads, expected_token, sampler);
+    if let Ok(Some(bundle)) = result {
+        let message = match upload_sender {
+            Some(sender) => match sender.try_send(UploadJob { stream, bundle }) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::TrySendError::Full(job)) => {
+                    stream = job.stream;
+                    "Upload queue is full"
+                }
+                Err(mpsc::TrySendError::Disconnected(job)) => {
+                    stream = job.stream;
+                    "Upload worker is unavailable"
+                }
+            },
+            None => "Upload is not connected yet",
+        };
+        let result = send_reply(&mut stream, &Response::Error { message: message.into() });
+        close_stream(&mut stream);
+        return result;
+    }
+    close_stream(&mut stream);
+    result.map(|_| ())
+}
+
 fn handle_upload(stream: &mut ServerStream, bundle: &BundleInfo, directory: &Path) -> io::Result<()> {
+    if let Err(error) = crate::deploy::validate_bundle_info(bundle) {
+        let reply = Response::Error { message: error.to_string() };
+        return send_reply(stream, &reply);
+    }
+
     send_reply(stream, &Response::UploadReady)?;
     let reply = match crate::deploy::receive_bundle(stream, bundle, directory) {
         Ok(_) => Response::Uploaded { sha256: bundle.sha256.clone() },
         Err(error) => Response::Error { message: error.to_string() },
     };
     send_reply(stream, &reply)
+}
+
+fn start_upload_worker(directory: PathBuf) -> io::Result<(mpsc::SyncSender<UploadJob>, JoinHandle<()>)> {
+    let (sender, receiver) = mpsc::sync_channel::<UploadJob>(1);
+    let worker = std::thread::Builder::new().spawn(move || {
+        while let Ok(mut job) = receiver.recv() {
+            if let Err(error) = handle_upload(&mut job.stream, &job.bundle, &directory) {
+                eprintln!("Upload failed: {error}");
+            }
+            close_stream(&mut job.stream);
+        }
+    })?;
+    Ok((sender, worker))
 }
 
 fn list_apps(workloads: &mut [ManagedWorkload], sampler: &mut Sampler) -> Response {
@@ -223,7 +285,7 @@ fn log_reply(runner: &ProcessRunner, after_id: u64) -> io::Result<Response> {
     Ok(Response::Logs { entries })
 }
 
-fn handle_client(stream: &mut ServerStream, workloads: &mut [ManagedWorkload], expected_token: &str, sampler: &mut Sampler) -> io::Result<()> {
+fn handle_client(stream: &mut ServerStream, workloads: &mut [ManagedWorkload], expected_token: &str, sampler: &mut Sampler) -> io::Result<Option<BundleInfo>> {
     let input = tls::read_message(stream)?;
     let authenticated = match serde_json::from_str::<AuthenticatedRequest>(&input) {
         Ok(request) => request,
@@ -231,7 +293,7 @@ fn handle_client(stream: &mut ServerStream, workloads: &mut [ManagedWorkload], e
             let reply = Response::Error {
                 message: String::from("Invalid request"),
             };
-            return send_reply(stream, &reply);
+            return send_reply(stream, &reply).map(|_| None);
         }
     };
 
@@ -239,15 +301,19 @@ fn handle_client(stream: &mut ServerStream, workloads: &mut [ManagedWorkload], e
         let reply = Response::Error {
             message: String::from("Authentication failed"),
         };
-        return send_reply(stream, &reply);
+        return send_reply(stream, &reply).map(|_| None);
     }
 
-    if matches!(&authenticated.request, Request::ListApps) {
-        let reply = list_apps(workloads, sampler);
-        return send_reply(stream, &reply);
-    }
+    let request = match authenticated.request {
+        Request::Upload { bundle } => return Ok(Some(bundle)),
+        Request::ListApps => {
+            let reply = list_apps(workloads, sampler);
+            return send_reply(stream, &reply).map(|_| None);
+        }
+        request => request,
+    };
 
-    let requested_name = match &authenticated.request {
+    let requested_name = match &request {
         Request::StatusApp { workload_name }
         | Request::StopApp { workload_name }
         | Request::LogsApp { workload_name, .. }
@@ -262,7 +328,7 @@ fn handle_client(stream: &mut ServerStream, workloads: &mut [ManagedWorkload], e
                 let reply = Response::Error {
                     message: format!("Unknown app: {}", name),
                 };
-                return send_reply(stream, &reply);
+                return send_reply(stream, &reply).map(|_| None);
             }
         }
     } else {
@@ -270,13 +336,13 @@ fn handle_client(stream: &mut ServerStream, workloads: &mut [ManagedWorkload], e
             let reply = Response::Error {
                 message: String::from("Choose an app before sending commands"),
             };
-            return send_reply(stream, &reply);
+            return send_reply(stream, &reply).map(|_| None);
         }
         &mut workloads[0]
     };
 
-    let mut reply = match authenticated.request {
-        Request::ListApps => unreachable!("list requests are handled above"),
+    let mut reply = match request {
+        Request::ListApps | Request::Upload { .. } => unreachable!("requests without an app are handled above"),
         Request::LogsApp { after_id, .. } => log_reply(&workload.runner, after_id)?,
         Request::Status | Request::StatusApp { .. } => Response::Status { status: workload.status() },
         Request::Stop | Request::StopApp { .. } => Response::Status { status: workload.stop() },
@@ -284,14 +350,11 @@ fn handle_client(stream: &mut ServerStream, workloads: &mut [ManagedWorkload], e
             Ok(status) => Response::Status { status },
             Err(message) => Response::Error { message },
         },
-        Request::Upload { .. } => Response::Error {
-            message: String::from("Upload is not connected yet"),
-        },
     };
     if let Response::Status { status } = &mut reply {
         status.metrics = Some(sampler.sample());
     }
     send_reply(stream, &reply)?;
 
-    Ok(())
+    Ok(None)
 }

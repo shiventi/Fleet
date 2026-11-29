@@ -182,10 +182,8 @@ tar -tf /tmp/hello.tar
 
 The output contains fleet.json and app/app.py. Use a fresh output path; existing
 bundles are never overwritten. This does not upload or start the app.
-Internal helpers can hash and receive up to 128 MiB, checking the size and SHA-256
-before saving without overwrites. The TLS upload handler is tested on its own;
-agent upload requests still return an error. The worker, CLI, tar checks, and
-installation are not connected yet.
+The upload worker is tested over loopback, but CLI agents still reject uploads.
+The upload CLI, tar checks, and installation are not connected yet.
 Run its tests with `cargo test --locked deploy::tests`.
 
 ## Checks

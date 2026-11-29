@@ -120,7 +120,7 @@ pub fn bundle_info(path: &Path) -> io::Result<BundleInfo> {
     })
 }
 
-pub fn receive_bundle(reader: &mut impl Read, info: &BundleInfo, directory: &Path) -> io::Result<PathBuf> {
+pub(crate) fn validate_bundle_info(info: &BundleInfo) -> io::Result<()> {
     if info.size == 0 || info.size > 128 * 1024 * 1024 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid bundle size"));
     }
@@ -130,6 +130,12 @@ pub fn receive_bundle(reader: &mut impl Read, info: &BundleInfo, directory: &Pat
     if !valid_hash {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid bundle hash"));
     }
+
+    Ok(())
+}
+
+pub fn receive_bundle(reader: &mut impl Read, info: &BundleInfo, directory: &Path) -> io::Result<PathBuf> {
+    validate_bundle_info(info)?;
 
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
     let mut limited = reader.take(info.size);

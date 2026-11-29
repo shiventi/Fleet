@@ -86,6 +86,8 @@ Returns an error if encoding or writing fails.
 ## handle_client
 
 Checks the request's token before handling its command.
+Returns upload metadata to the dispatcher after authentication, without selecting
+an app or reading the upload body.
 Rejects unnamed commands when the agent has several apps. StatusApp, StopApp,
 ScaleApp, and LogsApp select one app by name. ListApps returns every app after checking
 the token. The dashboard and log CLI use named requests; status, stop, and scale
@@ -99,10 +101,18 @@ Invalid requests or wrong tokens receive an error reply without changing the wor
 
 ## handle_upload
 
-Sends UploadReady, receives the announced bytes, then replies with Uploaded and
-the hash, or an error. The caller must authenticate first and choose the folder.
-This helper is not routed from handle_client yet; uploads still return an error.
-A bounded background worker and upload CLI are not connected yet.
+Checks the upload header before sending UploadReady. Receives the announced
+bytes and replies with Uploaded and the hash, or an error.
+
+## Upload worker
+
+The dispatcher hands off the TLS connection without waiting for the worker.
+One upload can run and one can wait. Full or disconnected queues return an
+error. The worker closes each handed-off connection after replying. On shutdown
+the agent drops the sender, stops the apps, then joins the worker.
+
+Neither CLI agent mode enables the worker yet. Loopback tests supply a private
+directory. An upload-specific deadline, storage budget, and CLI are still pending.
 
 ## log_reply
 

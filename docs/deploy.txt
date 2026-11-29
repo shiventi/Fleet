@@ -58,9 +58,8 @@ Rejects early EOF, read errors, and hash mismatches. Saves as `<hash>.tar`
 only after checking and syncing the file, without replacing existing files or
 symlinks. Errors remove the temporary file.
 
-This helper is not connected to a client command or agent request yet. It does
-not check tar entries, extract files, or start apps. Its caller must provide
-authentication, read deadlines, and storage limits before accepting network data.
+The upload worker uses this helper in loopback tests. CLI agents leave uploads
+disabled. The helper does not check tar entries, extract files, or start apps.
 The destination folder must not be writable by untrusted users.
 
 ## open_source
